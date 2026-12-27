@@ -148,6 +148,12 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Setup Android SDK licenses
+        run: |
+          if [ -d "$ANDROID_HOME/cmdline-tools/latest/bin" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:

@@ -559,6 +559,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -607,6 +609,12 @@ private val UNIVERSAL_RTSP_PATHS = listOf(
     "/live",
     "/ch0_0.h264",
     "/videoMain"
+)
+
+private data class PlayerHolder(
+    val libVlc: LibVLC,
+    val player: MediaPlayer,
+    var lastUrl: String = ""
 )
 
 class MainActivity : ComponentActivity() {
@@ -721,6 +729,7 @@ private suspend fun scanLanRtspHosts(localIp: String?, gatewayIp: String?): List
 fun UniversalCameraScreen(title: String, initialUrl: String) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var statusText by remember { mutableStateOf("Menghubungkan ke Wi-Fi...") }
     var username by remember { mutableStateOf("admin") }
@@ -730,6 +739,7 @@ fun UniversalCameraScreen(title: String, initialUrl: String) {
     var discoveredHosts by remember { mutableStateOf<List<String>>(emptyList()) }
     var pathIndex by remember { mutableIntStateOf(0) }
     var currentHost by remember { mutableStateOf("") }
+    var reloadNonce by remember { mutableIntStateOf(0) }
 
     fun buildCandidateUrl(host: String, idx: Int): String {
         val auth = if (username.isNotBlank() || password.isNotEmpty()) "$username:$password@" else ""
@@ -753,6 +763,7 @@ fun UniversalCameraScreen(title: String, initialUrl: String) {
                 val url = buildCandidateUrl(currentHost, 0)
                 streamUrl = url
                 activeUrl = url
+                reloadNonce++
                 statusText = "Ditemukan \${hosts.size} kamera. Mencoba $currentHost..."
             } else {
                 statusText = "Belum ada kamera RTSP terdeteksi. Pastikan HP satu Wi-Fi atau masukkan URL manual."
@@ -799,44 +810,50 @@ fun UniversalCameraScreen(title: String, initialUrl: String) {
                 player.setEventListener { ev ->
                     when (ev.type) {
                         MediaPlayer.Event.Playing -> {
-                            statusText = "LIVE: $activeUrl"
+                            mainHandler.post {
+                                statusText = "LIVE: $activeUrl"
+                            }
                         }
                         MediaPlayer.Event.EncounteredError -> {
-                            // Otomatis coba path RTSP merek lain jika gagal
-                            if (currentHost.isNotBlank() && pathIndex < UNIVERSAL_RTSP_PATHS.lastIndex) {
-                                val next = pathIndex + 1
-                                pathIndex = next
-                                val nextUrl = buildCandidateUrl(currentHost, next)
-                                streamUrl = nextUrl
-                                activeUrl = nextUrl
-                                statusText = "Mencoba format path berikutnya (\${next + 1}/\${UNIVERSAL_RTSP_PATHS.size})..."
-                            } else {
-                                statusText = "Gagal memutar. Cek username/password kamera atau path RTSP."
+                            mainHandler.post {
+                                if (currentHost.isNotBlank() && pathIndex < UNIVERSAL_RTSP_PATHS.lastIndex) {
+                                    val next = pathIndex + 1
+                                    pathIndex = next
+                                    val nextUrl = buildCandidateUrl(currentHost, next)
+                                    streamUrl = nextUrl
+                                    activeUrl = nextUrl
+                                    reloadNonce++
+                                    statusText = "Mencoba format path berikutnya (\${next + 1}/\${UNIVERSAL_RTSP_PATHS.size})..."
+                                } else {
+                                    statusText = "Gagal memutar. Cek username/password kamera atau path RTSP."
+                                }
                             }
                         }
                     }
                 }
-                layout.tag = Pair(libVlc, player)
+                layout.tag = PlayerHolder(libVlc, player)
                 layout
             },
             update = { view ->
-                @Suppress("UNCHECKED_CAST")
-                val (libVlc, player) = view.tag as Pair<LibVLC, MediaPlayer>
-                val media = Media(libVlc, Uri.parse(activeUrl)).apply {
-                    addOption(":rtsp-tcp")
-                    addOption(":network-caching=300")
+                val holder = view.tag as PlayerHolder
+                val targetKey = "$activeUrl#$reloadNonce"
+                if (holder.lastUrl != targetKey && activeUrl.isNotBlank()) {
+                    holder.lastUrl = targetKey
+                    val media = Media(holder.libVlc, Uri.parse(activeUrl)).apply {
+                        addOption(":rtsp-tcp")
+                        addOption(":network-caching=300")
+                    }
+                    holder.player.media = media
+                    media.release()
+                    holder.player.play()
                 }
-                player.media = media
-                media.release()
-                player.play()
             },
             onRelease = { view ->
-                @Suppress("UNCHECKED_CAST")
-                val (libVlc, player) = view.tag as Pair<LibVLC, MediaPlayer>
-                player.stop()
-                player.detachViews()
-                player.release()
-                libVlc.release()
+                val holder = view.tag as PlayerHolder
+                holder.player.stop()
+                holder.player.detachViews()
+                holder.player.release()
+                holder.libVlc.release()
             }
         )
 
@@ -855,6 +872,7 @@ fun UniversalCameraScreen(title: String, initialUrl: String) {
                     val url = buildCandidateUrl(ip, 0)
                     streamUrl = url
                     activeUrl = url
+                    reloadNonce++
                 }) {
                     Text(ip, color = Color(0xFF38BDF8))
                 }
@@ -891,6 +909,7 @@ fun UniversalCameraScreen(title: String, initialUrl: String) {
             onClick = {
                 pathIndex = UNIVERSAL_RTSP_PATHS.size // hentikan auto-cycle saat URL manual
                 activeUrl = streamUrl.trim()
+                reloadNonce++
             },
             modifier = Modifier.fillMaxWidth().height(48.dp)
         ) {
