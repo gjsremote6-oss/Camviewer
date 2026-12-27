@@ -1,0 +1,6 @@
+{
+  "name": "LensaCam",
+  "description": "Aplikasi monitor livestream CCTV IP E27 (V380, Yoosee, ICSee, ONVIF) lokal dan internet untuk Android dengan dukungan HLS, MJPEG, PTZ, dan PWA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
