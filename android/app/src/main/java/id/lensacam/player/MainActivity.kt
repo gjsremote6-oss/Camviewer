@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import android.net.wifi.WifiManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -46,6 +47,10 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.MulticastSocket
 import java.net.Socket
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import javax.xml.parsers.DocumentBuilderFactory
 import java.util.UUID
 
 /**
@@ -86,6 +91,13 @@ private data class WifiConnectionInfo(
     val network: Network,
     val gatewayIp: String?,
     val localIp: String?
+)
+
+private data class OnvifDevice(val host: String, val deviceServiceUrl: String)
+
+private data class CameraScanResult(
+    val rtspEndpoints: List<String>,
+    val onvifStreamUrls: List<String>
 )
 
 class MainActivity : ComponentActivity() {
@@ -317,8 +329,8 @@ private suspend fun discoverOnvifCameras(
     context: Context,
     network: Network,
     localIp: String?
-): List<String> = withContext(Dispatchers.IO) {
-    val found = mutableSetOf<String>()
+): List<OnvifDevice> = withContext(Dispatchers.IO) {
+    val found = linkedMapOf<String, OnvifDevice>()
     val msgId = UUID.randomUUID().toString()
     val probe = """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -348,8 +360,8 @@ private suspend fun discoverOnvifCameras(
         val networkInterface = localAddress?.let { NetworkInterface.getByInetAddress(it) }
         MulticastSocket(null).use { socket ->
             socket.reuseAddress = true
-            socket.bind(InetSocketAddress(0))
             network.bindSocket(socket)
+            socket.bind(InetSocketAddress(0))
             socket.soTimeout = 300
             if (networkInterface != null) {
                 socket.joinGroup(InetSocketAddress(group, 3702), networkInterface)
@@ -361,7 +373,15 @@ private suspend fun discoverOnvifCameras(
                 try {
                     val pkt = DatagramPacket(buf, buf.size)
                     socket.receive(pkt)
-                    pkt.address.hostAddress?.let { found.add(it) }
+                    val response = String(pkt.data, pkt.offset, pkt.length)
+                    val deviceUrl = Regex("""https?://[^\s<]+""")
+                        .find(response.substringAfter("<d:XAddrs>", "").substringBefore("</d:XAddrs>"))
+                        ?.value
+                        ?.trimEnd()
+                    val host = pkt.address.hostAddress
+                    if (host != null && deviceUrl != null) {
+                        found[host] = OnvifDevice(host, deviceUrl)
+                    }
                 } catch (_: java.net.SocketTimeoutException) {
                     continue
                 }
@@ -372,17 +392,242 @@ private suspend fun discoverOnvifCameras(
     } finally {
         multicastLock.release()
     }
-    found.toList()
+    found.values.toList()
+}
+
+private fun parseXml(xml: String): org.w3c.dom.Document? {
+    return try {
+        val factory = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            setFeature("http://xml.org/sax/features/external-general-entities", false)
+            setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+        }
+        factory.newDocumentBuilder().parse(xml.byteInputStream())
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun org.w3c.dom.Document.firstElementText(name: String): String? {
+    val nodes = getElementsByTagNameNS("*", name)
+    if (nodes.length == 0) return null
+    return nodes.item(0)?.textContent?.trim()?.takeIf { it.isNotEmpty() }
+}
+
+private fun org.w3c.dom.Document.childElementText(
+    parentName: String,
+    childName: String
+): String? {
+    val parents = getElementsByTagNameNS("*", parentName)
+    for (index in 0 until parents.length) {
+        val parent = parents.item(index)
+        val children = (parent as? org.w3c.dom.Element)
+            ?.getElementsByTagNameNS("*", childName)
+            ?: continue
+        if (children.length > 0) {
+            return children.item(0)?.textContent?.trim()?.takeIf { it.isNotEmpty() }
+        }
+    }
+    return null
+}
+
+private fun digestAuthorization(
+    challenge: String,
+    method: String,
+    url: URL,
+    username: String,
+    password: String
+): String? {
+    val values = Regex("""(\w+)=(?:"([^"]*)"|([^,\s]+))""")
+        .findAll(challenge)
+        .associate { match ->
+            match.groupValues[1].lowercase() to
+                (match.groupValues[2].ifEmpty { match.groupValues[3] })
+        }
+    val realm = values["realm"] ?: return null
+    val nonce = values["nonce"] ?: return null
+    val algorithm = values["algorithm"] ?: "MD5"
+    if (!algorithm.equals("MD5", ignoreCase = true)) return null
+    val qop = values["qop"]?.split(',')?.map(String::trim)
+        ?.firstOrNull { it.equals("auth", ignoreCase = true) }
+    val uri = url.file.ifEmpty { "/" }
+    val cnonce = UUID.randomUUID().toString().replace("-", "")
+    val nonceCount = "00000001"
+    fun md5(value: String) = MessageDigest.getInstance("MD5")
+        .digest(value.toByteArray(Charsets.ISO_8859_1))
+        .joinToString("") { "%02x".format(it) }
+
+    val ha1 = md5("$username:$realm:$password")
+    val ha2 = md5("$method:$uri")
+    val response = if (qop != null) {
+        md5("$ha1:$nonce:$nonceCount:$cnonce:$qop:$ha2")
+    } else {
+        md5("$ha1:$nonce:$ha2")
+    }
+    val header = buildString {
+        append("Digest username=\"${username.replace("\"", "")}\"")
+        append(", realm=\"${realm.replace("\"", "")}\"")
+        append(", nonce=\"${nonce.replace("\"", "")}\"")
+        append(", uri=\"$uri\", response=\"$response\", algorithm=MD5")
+        values["opaque"]?.let { append(", opaque=\"${it.replace("\"", "")}\"") }
+        if (qop != null) append(", qop=$qop, nc=$nonceCount, cnonce=\"$cnonce\"")
+    }
+    return header
+}
+
+private fun onvifSoapRequest(
+    network: Network,
+    endpoint: String,
+    action: String,
+    envelope: String,
+    username: String,
+    password: String
+): String? {
+    val url = URL(endpoint)
+    fun send(authorization: String?): Triple<Int, String, String?> {
+        val connection = network.openConnection(url) as HttpURLConnection
+        try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 3500
+            connection.readTimeout = 3500
+            connection.doOutput = true
+            connection.setRequestProperty(
+                "Content-Type",
+                "application/soap+xml; charset=utf-8; action=\"$action\""
+            )
+            connection.setRequestProperty("SOAPAction", "\"$action\"")
+            if (authorization != null) {
+                connection.setRequestProperty("Authorization", authorization)
+            }
+            connection.outputStream.use { it.write(envelope.toByteArray(Charsets.UTF_8)) }
+            val code = connection.responseCode
+            val body = (if (code in 200..299) connection.inputStream else connection.errorStream)
+                ?.bufferedReader()
+                ?.use { it.readText() }
+                .orEmpty()
+            return Triple(code, body, connection.getHeaderField("WWW-Authenticate"))
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    return try {
+        val (code, body, challenge) = send(null)
+        if (code in 200..299) return body
+        if (code != HttpURLConnection.HTTP_UNAUTHORIZED || username.isBlank()) return null
+        val authChallenge = challenge ?: return null
+        val authorization = if (authChallenge.startsWith("Digest", ignoreCase = true)) {
+            digestAuthorization(authChallenge, "POST", url, username, password)
+        } else if (authChallenge.startsWith("Basic", ignoreCase = true)) {
+            "Basic " + Base64.encodeToString(
+                "$username:$password".toByteArray(Charsets.UTF_8),
+                Base64.NO_WRAP
+            )
+        } else {
+            null
+        } ?: return null
+        send(authorization).let { (retryCode, retryBody, _) ->
+            if (retryCode in 200..299) retryBody else null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun xmlEscape(value: String): String = value
+    .replace("&", "&amp;")
+    .replace("\"", "&quot;")
+    .replace("<", "&lt;")
+    .replace(">", "&gt;")
+
+private suspend fun getOnvifStreamUrl(
+    network: Network,
+    device: OnvifDevice,
+    username: String,
+    password: String
+): String? = withContext(Dispatchers.IO) {
+    val capabilitiesAction = "http://www.onvif.org/ver10/device/wsdl/GetCapabilities"
+    val capabilitiesEnvelope = """
+        <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+                    xmlns:tds="http://www.onvif.org/ver10/device/wsdl">
+          <s:Body><tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities></s:Body>
+        </s:Envelope>
+    """.trimIndent()
+    val capabilities = onvifSoapRequest(
+        network, device.deviceServiceUrl, capabilitiesAction, capabilitiesEnvelope, username, password
+    ) ?: return@withContext null
+    val capabilitiesDoc = parseXml(capabilities) ?: return@withContext null
+    val mediaServiceUrl = capabilitiesDoc.childElementText("Media", "XAddr")
+        ?: return@withContext null
+
+    val mediaAction = "http://www.onvif.org/ver10/media/wsdl/GetProfiles"
+    val profilesEnvelope = """
+        <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+                    xmlns:trt="http://www.onvif.org/ver10/media/wsdl">
+          <s:Body><trt:GetProfiles /></s:Body>
+        </s:Envelope>
+    """.trimIndent()
+    val profiles = onvifSoapRequest(
+        network, mediaServiceUrl, mediaAction, profilesEnvelope, username, password
+    ) ?: return@withContext null
+    val profilesDoc = parseXml(profiles) ?: return@withContext null
+    val profileNodes = profilesDoc.getElementsByTagNameNS("*", "Profiles")
+    if (profileNodes.length == 0) return@withContext null
+    val profileToken = profileNodes.item(0)?.attributes?.getNamedItem("token")?.nodeValue
+        ?: return@withContext null
+
+    val streamAction = "http://www.onvif.org/ver10/media/wsdl/GetStreamUri"
+    val streamEnvelope = """
+        <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+                    xmlns:trt="http://www.onvif.org/ver10/media/wsdl"
+                    xmlns:tt="http://www.onvif.org/ver10/schema">
+          <s:Body>
+            <trt:GetStreamUri>
+              <trt:StreamSetup>
+                <tt:Stream>RTP-Unicast</tt:Stream>
+                <tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport>
+              </trt:StreamSetup>
+              <trt:ProfileToken>${xmlEscape(profileToken)}</trt:ProfileToken>
+            </trt:GetStreamUri>
+          </s:Body>
+        </s:Envelope>
+    """.trimIndent()
+    val streamResponse = onvifSoapRequest(
+        network, mediaServiceUrl, streamAction, streamEnvelope, username, password
+    ) ?: return@withContext null
+    val uri = parseXml(streamResponse)?.firstElementText("Uri") ?: return@withContext null
+    val parsed = Uri.parse(uri)
+    if (parsed.scheme !in setOf("rtsp", "rtsps") || parsed.host.isNullOrBlank()) {
+        return@withContext null
+    }
+    if (parsed.encodedUserInfo != null || username.isBlank()) return@withContext uri
+    Uri.Builder()
+        .scheme(parsed.scheme)
+        .encodedAuthority(
+            "${Uri.encode(username)}:${Uri.encode(password)}@${parsed.encodedAuthority}"
+        )
+        .encodedPath(parsed.encodedPath)
+        .encodedQuery(parsed.encodedQuery)
+        .encodedFragment(parsed.encodedFragment)
+        .build()
+        .toString()
 }
 
 private suspend fun scanLanRtspHosts(
     context: Context,
     network: Network,
     localIp: String?,
-    gatewayIp: String?
-): List<String> =
+    gatewayIp: String?,
+    username: String,
+    password: String
+): CameraScanResult =
     withContext(Dispatchers.IO) {
-        val hosts = discoverOnvifCameras(context, network, localIp).toMutableSet()
+        val onvifDevices = discoverOnvifCameras(context, network, localIp)
+        val streamUrls = onvifDevices.mapNotNull { device ->
+            async { getOnvifStreamUrl(network, device, username, password) }
+        }.awaitAll().filterNotNull()
+        val hosts = onvifDevices.map { it.host }.toMutableSet()
         val priority = listOfNotNull(
             gatewayIp,
             "192.168.1.1",
@@ -399,7 +644,7 @@ private suspend fun scanLanRtspHosts(
 
         val ports = listOf(554, 8554, 10554)
         val semaphore = Semaphore(32)
-        hosts.toList().map { host ->
+        val endpoints = hosts.toList().map { host ->
             async {
                 for (port in ports) {
                     val isOpen = semaphore.withPermit {
@@ -410,6 +655,7 @@ private suspend fun scanLanRtspHosts(
                 null
             }
         }.awaitAll().filterNotNull().distinct()
+        CameraScanResult(endpoints, streamUrls)
     }
 
 @Composable
@@ -427,6 +673,7 @@ fun UniversalCameraScreen(title: String, initialUrl: String, onBack: () -> Unit)
     var streamUrl by remember { mutableStateOf(initialUrl) }
     var activeUrl by remember { mutableStateOf(initialUrl) }
     var discoveredHosts by remember { mutableStateOf<List<String>>(emptyList()) }
+    var onvifStreamUrls by remember { mutableStateOf<List<String>>(emptyList()) }
     var pathIndex by remember { mutableIntStateOf(0) }
     var currentHost by remember { mutableStateOf("") }
     var reloadNonce by remember { mutableIntStateOf(0) }
@@ -456,22 +703,33 @@ fun UniversalCameraScreen(title: String, initialUrl: String, onBack: () -> Unit)
                     statusText = "Wi-Fi belum tersambung. Sambungkan ke hotspot kamera atau jaringan router yang sama."
                     return@launch
                 }
-                val hosts = scanLanRtspHosts(
+                val result = scanLanRtspHosts(
                     context,
                     wifi.network,
                     wifi.localIp,
-                    wifi.gatewayIp
+                    wifi.gatewayIp,
+                    username,
+                    password
                 )
-                discoveredHosts = hosts
-                if (hosts.isNotEmpty()) {
-                    currentHost = hosts.first()
+                discoveredHosts = result.rtspEndpoints
+                onvifStreamUrls = result.onvifStreamUrls
+                if (result.onvifStreamUrls.isNotEmpty()) {
+                    currentHost = ""
+                    pathIndex = UNIVERSAL_RTSP_PATHS.size
+                    streamUrl = result.onvifStreamUrls.first()
+                    activeUrl = result.onvifStreamUrls.first()
+                    reloadNonce++
+                    statusText = "Stream ONVIF ditemukan. Menghubungkan ke kamera..."
+                } else if (result.rtspEndpoints.isNotEmpty()) {
+                    currentHost = result.rtspEndpoints.first()
                     pathIndex = 0
                     val url = buildCandidateUrl(currentHost, 0)
                     streamUrl = url
                     activeUrl = url
                     reloadNonce++
-                    statusText = "Ditemukan ${hosts.size} endpoint RTSP. Mencoba ${hosts.first()}..."
+                    statusText = "Ditemukan ${result.rtspEndpoints.size} endpoint RTSP. Mencoba ${result.rtspEndpoints.first()}..."
                 } else {
+                    currentHost = ""
                     statusText = "Tidak ada port RTSP standar yang terbuka. Masukkan URL RTSP/HTTP/HLS lengkap atau pastikan RTSP/ONVIF diaktifkan pada kamera."
                 }
             } catch (e: Exception) {
@@ -610,6 +868,22 @@ fun UniversalCameraScreen(title: String, initialUrl: String, onBack: () -> Unit)
                     reloadNonce++
                 }) {
                     Text(endpoint, color = Color(0xFF38BDF8))
+                }
+            }
+        }
+
+        if (onvifStreamUrls.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Text("Stream ONVIF ditemukan:", color = Color.LightGray, style = MaterialTheme.typography.labelMedium)
+            onvifStreamUrls.forEachIndexed { index, uri ->
+                TextButton(onClick = {
+                    currentHost = ""
+                    pathIndex = UNIVERSAL_RTSP_PATHS.size
+                    streamUrl = uri
+                    activeUrl = uri
+                    reloadNonce++
+                }) {
+                    Text("Kamera ONVIF ${index + 1}", color = Color(0xFF38BDF8))
                 }
             }
         }
